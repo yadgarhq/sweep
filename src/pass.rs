@@ -1,12 +1,18 @@
 //! One pass: the cutoff, the batches, the stop rule and the error policy.
 
-use sqlx::mysql::MySqlDatabaseError;
-use sqlx::{Connection, MySqlPool};
+use std::future::Future;
+use std::pin::Pin;
+
+use sqlx::pool::PoolConnection;
+use sqlx::{Connection, MySqlPool, Pool};
 use yadgar_store::sqlstate::{classify, Contention};
 
-use crate::{Batch, Cutoff, SweepSpec};
+use crate::arm::{Arm, ArmBatch};
+use crate::mariadb::MariaDb;
+use crate::{Batch, SweepSpec};
 
-/// 1213 is tried at most this many times IN ALL per batch; the last 1213
+/// A deadlock (MariaDB 1213, PostgreSQL 40P01) is tried at most this many
+/// times IN ALL per batch; the last one
 /// stops the pass and the next tick tries again. A sweep answers no RPC, so
 /// this is the sweep's own policy, not ADR-1616's retry budget.
 const DEADLOCK_ATTEMPTS: u32 = 3; // ADR-0569-EXCEPTION(CB): plan BC's policy, not a tunable.
@@ -20,7 +26,8 @@ pub enum Outcome {
     /// The pass ran `batch_cap` batches, or the shutdown signal came between
     /// batches. The next pass resumes.
     Capped,
-    /// 1213 on the last allowed attempt of a batch, or 1205 once.
+    /// A deadlock (1213, 40P01) on the last allowed attempt of a batch, or a
+    /// lock wait (1205, 55P03) once.
     Deadlock,
     /// Any other error: the store unreachable, the pool timed out, or an
     /// engine error that is not lock contention.
@@ -58,12 +65,12 @@ pub async fn run_pass<B: Batch + ?Sized>(
     spec: &SweepSpec,
     batch: &B,
 ) -> PassReport {
-    run_pass_until(pool, spec, batch, &|| false).await
+    run_pass_until::<MariaDb, B>(pool, spec, batch, &|| false).await
 }
 
-/// [`run_pass`], checking `stop` before each batch.
-pub(crate) async fn run_pass_until<B: Batch + ?Sized>(
-    pool: &MySqlPool,
+/// [`run_pass`] on either arm, checking `stop` before each batch.
+pub(crate) async fn run_pass_until<A: Arm, B: ArmBatch<A> + ?Sized>(
+    pool: &Pool<A::Db>,
     spec: &SweepSpec,
     batch: &B,
     stop: &(dyn Fn() -> bool + Sync),
@@ -74,7 +81,12 @@ pub(crate) async fn run_pass_until<B: Batch + ?Sized>(
         batches: 0,
         attempts: 0,
     };
-    report.outcome = sweep(pool, spec, batch, stop, &mut report).await;
+    // Boxed as `Send` here, where every lifetime is concrete: left to the
+    // caller, rustc cannot prove the generic future `Send` for all lifetimes
+    // and `tokio::spawn(run_pass(..))` fails to compile.
+    let pass: Pin<Box<dyn Future<Output = Outcome> + Send + '_>> =
+        Box::pin(sweep::<A, B>(pool, spec, batch, stop, &mut report));
+    report.outcome = pass.await;
     crate::metrics::record(spec, &report);
     tracing::info!(
         module = %spec.module,
@@ -92,17 +104,17 @@ pub(crate) async fn run_pass_until<B: Batch + ?Sized>(
     report
 }
 
-async fn sweep<B: Batch + ?Sized>(
-    pool: &MySqlPool,
+async fn sweep<A: Arm, B: ArmBatch<A> + ?Sized>(
+    pool: &Pool<A::Db>,
     spec: &SweepSpec,
     batch: &B,
     stop: &(dyn Fn() -> bool + Sync),
     report: &mut PassReport,
 ) -> Outcome {
-    let cutoff = match read_cutoff(pool, spec.retention_days).await {
+    let cutoff = match read_cutoff::<A>(pool, spec.retention_days).await {
         Ok(cutoff) => cutoff,
         Err(error) => {
-            warn(spec, "cutoff", &error);
+            warn::<A>(spec, "cutoff", &error);
             return Outcome::Unavailable;
         }
     };
@@ -110,7 +122,7 @@ async fn sweep<B: Batch + ?Sized>(
         if report.batches >= spec.batch_cap || stop() {
             return Outcome::Capped;
         }
-        let deleted = match with_retries(pool, spec, batch, &cutoff, report).await {
+        let deleted = match with_retries::<A, B>(pool, spec, batch, &cutoff, report).await {
             Ok(deleted) => deleted,
             Err(outcome) => return outcome,
         };
@@ -126,28 +138,31 @@ async fn sweep<B: Batch + ?Sized>(
     }
 }
 
-async fn read_cutoff(pool: &MySqlPool, retention_days: u32) -> Result<Cutoff, sqlx::Error> {
+async fn read_cutoff<A: Arm>(
+    pool: &Pool<A::Db>,
+    retention_days: u32,
+) -> Result<A::Cutoff, sqlx::Error> {
     let mut conn = pool.acquire().await?;
-    Cutoff::read(&mut conn, retention_days).await
+    A::read_cutoff(&mut conn, retention_days).await
 }
 
-/// One batch, with the error policy: 1213 up to [`DEADLOCK_ATTEMPTS`] times
-/// in all, 1205 once, anything else once.
-async fn with_retries<B: Batch + ?Sized>(
-    pool: &MySqlPool,
+/// One batch, with the error policy: a deadlock up to [`DEADLOCK_ATTEMPTS`]
+/// times in all, a lock wait once, anything else once.
+async fn with_retries<A: Arm, B: ArmBatch<A> + ?Sized>(
+    pool: &Pool<A::Db>,
     spec: &SweepSpec,
     batch: &B,
-    cutoff: &Cutoff,
+    cutoff: &A::Cutoff,
     report: &mut PassReport,
 ) -> Result<u64, Outcome> {
     let mut deadlocks = 0;
     loop {
         report.attempts += 1;
-        let error = match attempt(pool, spec, batch, cutoff).await {
+        let error = match attempt::<A, B>(pool, spec, batch, cutoff).await {
             Ok(deleted) => return Ok(deleted),
             Err(error) => error,
         };
-        warn(spec, "batch", &error);
+        warn::<A>(spec, "batch", &error);
         match classify(&error) {
             Some(Contention::Deadlock) => {
                 deadlocks += 1;
@@ -161,45 +176,52 @@ async fn with_retries<B: Batch + ?Sized>(
     }
 }
 
-/// One transaction: acquire, READ COMMITTED for the next transaction only
-/// (ADR-0513, never `SESSION`), begin, the owner's batch, commit. An error
-/// drops the transaction, which rolls it back whole.
-async fn attempt<B: Batch + ?Sized>(
-    pool: &MySqlPool,
+/// One transaction: acquire, the arm's step before `BEGIN`, begin at READ
+/// COMMITTED without session state, the owner's batch, commit. An error drops
+/// the transaction, which rolls it back whole.
+async fn attempt<A: Arm, B: ArmBatch<A> + ?Sized>(
+    pool: &Pool<A::Db>,
     spec: &SweepSpec,
     batch: &B,
-    cutoff: &Cutoff,
+    cutoff: &A::Cutoff,
 ) -> Result<u64, sqlx::Error> {
     let mut conn = pool.acquire().await?;
-    if let Err(error) = sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *conn)
-        .await
-    {
-        // The one-shot level may be pending on this connection; do not hand
-        // it to the next borrower.
+    if let Err(error) = A::before_begin(&mut conn).await {
+        // A one-shot level may be pending on this connection; do not hand it
+        // to the next borrower.
         conn.close_on_drop();
         return Err(error);
     }
-    let failed = match Connection::begin(&mut *conn).await {
-        Ok(tx) => return in_transaction(tx, spec, batch, cutoff).await,
+    let failed = match begin::<A>(&mut conn).await {
+        Ok(tx) => return in_transaction::<A, B>(tx, spec, batch, cutoff).await,
         Err(error) => error,
     };
     conn.close_on_drop();
     Err(failed)
 }
 
+/// `BEGIN`, with the arm's statement when it names one.
+async fn begin<A: Arm>(
+    conn: &mut PoolConnection<A::Db>,
+) -> Result<sqlx::Transaction<'_, A::Db>, sqlx::Error> {
+    match A::begin_statement() {
+        Some(statement) => Connection::begin_with(&mut **conn, statement).await,
+        None => Connection::begin(&mut **conn).await,
+    }
+}
+
 /// The owner's batch inside the open transaction, then the commit.
-async fn in_transaction<B: Batch + ?Sized>(
-    mut tx: sqlx::Transaction<'_, sqlx::MySql>,
+async fn in_transaction<A: Arm, B: ArmBatch<A> + ?Sized>(
+    mut tx: sqlx::Transaction<'_, A::Db>,
     spec: &SweepSpec,
     batch: &B,
-    cutoff: &Cutoff,
+    cutoff: &A::Cutoff,
 ) -> Result<u64, sqlx::Error> {
     #[cfg(feature = "test-support")]
     if let Some(hooks) = &spec.hooks {
-        hooks.run_injected(&mut tx).await?;
+        hooks.run_injected::<A>(&mut tx).await?;
     }
-    let deleted = batch.run(&mut tx, cutoff, spec.batch_size).await?;
+    let deleted = batch.run_batch(&mut tx, cutoff, spec.batch_size).await?;
     #[cfg(feature = "test-support")]
     if let Some(hooks) = &spec.hooks {
         hooks.after_statement_hook().await;
@@ -210,27 +232,12 @@ async fn in_transaction<B: Batch + ?Sized>(
 
 /// Log an error by its class only. An engine's message can quote row content
 /// (a duplicate entry names its key), so it is never logged.
-fn warn(spec: &SweepSpec, stage: &'static str, error: &sqlx::Error) {
+fn warn<A: Arm>(spec: &SweepSpec, stage: &'static str, error: &sqlx::Error) {
     tracing::warn!(
         module = %spec.module,
         kind = %spec.kind,
         stage,
-        error = %error_class(error),
+        error = %A::error_class(error),
         "sweep step failed"
     );
-}
-
-fn error_class(error: &sqlx::Error) -> String {
-    match error {
-        sqlx::Error::Database(db) => match db.try_downcast_ref::<MySqlDatabaseError>() {
-            Some(my) => format!("engine error {}", my.number()),
-            None => "engine error".to_string(),
-        },
-        sqlx::Error::PoolTimedOut => "pool timed out".to_string(),
-        sqlx::Error::PoolClosed => "pool closed".to_string(),
-        sqlx::Error::Io(_) => "io".to_string(),
-        sqlx::Error::Tls(_) => "tls".to_string(),
-        sqlx::Error::Protocol(_) => "protocol".to_string(),
-        _ => "other".to_string(),
-    }
 }

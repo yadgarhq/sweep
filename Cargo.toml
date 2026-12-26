@@ -32,11 +32,19 @@ thiserror = "2"
 # each batch, answer 1213 or 1205, observe each pass's end). No service
 # enables this.
 test-support = []
+# The PostgreSQL arm (stage BCP; ADR-1638): `yadgar_sweep::pg`, for memory-db
+# (M21) and wiki-db (W11). OFF BY DEFAULT, as `yadgar-store`'s own `postgres`
+# feature is, so a MariaDB `-db` that pins this crate compiles exactly what it
+# compiled before, with no sqlx-postgres in its tree. It turns on
+# `yadgar-store`'s PostgreSQL arm of `sqlstate`, where 40P01 and 55P03 are told
+# apart.
+postgres = ["yadgar-store/postgres", "sqlx/postgres"]
 
 [dev-dependencies]
-# Turns `test-support` on for this crate's own integration tests only, so the
-# hook suites compile under `--all-features` and `--no-default-features` alike.
-yadgar-sweep = { path = ".", features = ["test-support"] }
+# Turns `test-support` and `postgres` on for this crate's own integration tests
+# only, so the hook suites and both engines' suites compile and run under
+# `--all-features` and `--no-default-features` alike (as `yadgar-store` does).
+yadgar-sweep = { path = ".", features = ["test-support", "postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 # A recorder to assert against. MUST resolve against metrics 0.24.
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }

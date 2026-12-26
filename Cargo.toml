@@ -7,12 +7,42 @@ license = "Apache-2.0"
 description = "The shared retention-sweep loop for yadgar -db services: claims and tombstones. Knows zero entity schemas; the owner supplies the statement."
 repository = "https://github.com/yadgarhq/sweep"
 
-# NO DEPENDENCIES YET. This is the repository skeleton only (P10 in
-# plans/the-background-modules.md in yadgarhq/docs). Stage BC adds
-# `yadgar-store` (a git dependency pinned by tag, which is why
-# `.cargo/config.toml`, `deny.toml`'s `[sources.allow-org]` and
-# `.github/workflows/repin.yaml` are here already) and `metrics` 0.24.
 [dependencies]
+# The pool type and the error classes (ADR-1721 consequences). `sqlstate` is
+# where 1213 and 1205 are told apart, once for the estate (ADR-1616); this
+# crate reads that classification rather than matching numbers itself.
+yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.9.0" }
+# The features `yadgar-store` already enables, and no more: rustls, never
+# native-tls (D63); no `chrono` or `time`, as in every consumer, so the cutoff
+# crosses as text and epoch seconds (`src/cutoff.rs`).
+sqlx = { version = "0.9", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring",
+    "mysql",
+] }
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
+tracing = "0.1"
+# The metrics FACADE only, at the major `yadgar-telemetry` uses, so the
+# counters reach the recorder `install_prometheus` already serves.
+metrics = "0.24"
+thiserror = "2"
+
+[features]
+# Test-only surface: `Hooks` (hold a batch open after its statement, run after
+# each batch, answer 1213 or 1205, observe each pass's end). No service
+# enables this.
+test-support = []
+
+[dev-dependencies]
+# Turns `test-support` on for this crate's own integration tests only, so the
+# hook suites compile under `--all-features` and `--no-default-features` alike.
+yadgar-sweep = { path = ".", features = ["test-support"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+# A recorder to assert against. MUST resolve against metrics 0.24.
+metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+# A captured subscriber with `log` bridged, for the no-key-in-any-log suite.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+tracing-log = "0.2"
 
 [lints.rust]
 unsafe_code = "forbid"

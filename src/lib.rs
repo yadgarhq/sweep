@@ -21,17 +21,29 @@
 //!
 //! It knows no table: the owner supplies a [`SweepSpec`] and one [`Batch`]
 //! function that runs the owner's statement. It builds no gRPC client
-//! (ADR-1619). This is the MariaDB arm (stage BC); the PostgreSQL arm is
-//! stage BCP.
+//! (ADR-1619).
+//!
+//! Two arms share that loop and policy. The MariaDB arm (stage BC) is the
+//! crate root: [`run_pass`], [`spawn`], [`Batch`] and [`Cutoff`]. The
+//! PostgreSQL arm (stage BCP, for memory-db and wiki-db on PostgreSQL 17,
+//! ADR-1638) is [`pg`], behind the `postgres` feature, with the same four
+//! names. On PostgreSQL the cutoff is `now() - make_interval(days => $1)`,
+//! SQLSTATE `40P01` is the deadlock class and `55P03` the lock-wait class, and
+//! the batch's transaction opens with `BEGIN ISOLATION LEVEL READ COMMITTED`,
+//! which binds that transaction only and sets no session state.
 
 #![forbid(unsafe_code)]
 
+mod arm;
 mod batch;
 mod cutoff;
 #[cfg(feature = "test-support")]
 mod hooks;
+mod mariadb;
 mod metrics;
 mod pass;
+#[cfg(feature = "postgres")]
+pub mod pg;
 mod spec;
 mod sweep_loop;
 

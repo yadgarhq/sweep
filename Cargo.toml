@@ -1,0 +1,22 @@
+[package]
+name = "yadgar-sweep"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+description = "The shared retention-sweep loop for yadgar -db services: claims and tombstones. Knows zero entity schemas; the owner supplies the statement."
+repository = "https://github.com/yadgarhq/sweep"
+
+# NO DEPENDENCIES YET. This is the repository skeleton only (P10 in
+# plans/the-background-modules.md in yadgarhq/docs). Stage BC adds
+# `yadgar-store` (a git dependency pinned by tag, which is why
+# `.cargo/config.toml`, `deny.toml`'s `[sources.allow-org]` and
+# `.github/workflows/repin.yaml` are here already) and `metrics` 0.24.
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# D59: warnings are errors at commit time, not in review.
+all = { level = "deny", priority = -1 }

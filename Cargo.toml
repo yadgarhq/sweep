@@ -22,9 +22,11 @@ sqlx = { version = "0.9", default-features = false, features = [
 ] }
 tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 tracing = "0.1"
-# The metrics FACADE only, at the major `yadgar-telemetry` uses, so the
-# counters reach the recorder `install_prometheus` already serves.
-metrics = "0.24"
+# The metrics FACADE only, at the major `yadgar-telemetry` uses (0.25 since
+# telemetry v0.3.0), so the counters reach the recorder `install_prometheus`
+# already serves. Another major is a second global with no recorder: every
+# series is then silently absent from /metrics (yaadgaar 1221).
+metrics = "0.25"
 thiserror = "2"
 
 [features]
@@ -46,8 +48,11 @@ postgres = ["yadgar-store/postgres", "sqlx/postgres"]
 # `--all-features` and `--no-default-features` alike (as `yadgar-store` does).
 yadgar-sweep = { path = ".", features = ["test-support", "postgres"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
-# A recorder to assert against. MUST resolve against metrics 0.24.
-metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+# A recorder to assert against. MUST resolve against metrics 0.25.
+metrics-util = { version = "0.21", default-features = false, features = ["debugging"] }
+# The exporter `yadgar-telemetry` v0.3.0 installs as a service's `/metrics`
+# recorder, at the same version, for `tests/exporter.rs` (yaadgaar 1221).
+metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # A captured subscriber with `log` bridged, for the no-key-in-any-log suite.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tracing-log = "0.2"

@@ -2,7 +2,7 @@
 name = "yadgar-sweep"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "Apache-2.0"
 description = "The shared retention-sweep loop for yadgar -db services: claims and tombstones. Knows zero entity schemas; the owner supplies the statement."
 repository = "https://github.com/yadgarhq/sweep"

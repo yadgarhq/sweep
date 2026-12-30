@@ -126,3 +126,41 @@ async fn an_unreachable_store_stops_the_pass_and_the_loop_lives_on() {
         .expect("the loop ends on the signal")
         .expect("the loop task did not panic");
 }
+
+/// MariaDB 1020 (`ER_CHECKREAD`, a snapshot conflict) is the 1213 class in
+/// `yadgar_store::sqlstate::classify` from store v0.9.3. This raises a REAL
+/// 1020 (a locking read of a row another transaction changed after this
+/// transaction's snapshot, `innodb_snapshot_isolation` ON by default from
+/// MariaDB 11.6) and checks the class the sweep's retry policy keys on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_snapshot_conflict_1020_classifies_as_the_deadlock_class() {
+    use sqlx::Executor;
+    use yadgar_store::sqlstate::{classify, Contention};
+
+    let db = common::scratch("err_snapshot_conflict").await;
+    common::create_t(&db).await;
+    common::insert_t(&db, "row-", 1, 0).await;
+    let mut reader = common::conn(&db).await;
+    let mut writer = common::conn(&db).await;
+
+    reader
+        .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .expect("level");
+    reader.execute("BEGIN").await.expect("begin");
+    reader
+        .execute("SELECT k FROM t WHERE k = 'row-1'")
+        .await
+        .expect("plain read opens the snapshot");
+    writer
+        .execute("UPDATE t SET created_at = created_at - INTERVAL 1 DAY WHERE k = 'row-1'")
+        .await
+        .expect("another transaction changes the row");
+
+    let error = reader
+        .execute("SELECT k FROM t WHERE k = 'row-1' FOR UPDATE")
+        .await
+        .expect_err("the locking read of a changed row raises 1020");
+
+    assert_eq!(classify(&error), Some(Contention::Deadlock), "{error}");
+}

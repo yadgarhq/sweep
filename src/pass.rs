@@ -24,7 +24,7 @@ pub enum Outcome {
     /// A batch deleted fewer than `batch_size` units: nothing old is left.
     Ok,
     /// The pass ran `batch_cap` batches, or the shutdown signal came between
-    /// batches. The next pass resumes.
+    /// batches or before a deadlock retry. The next pass resumes.
     Capped,
     /// A deadlock (1213, 40P01) on the last allowed attempt of a batch, or a
     /// lock wait (1205, 55P03) once.
@@ -122,7 +122,7 @@ async fn sweep<A: Arm, B: ArmBatch<A> + ?Sized>(
         if report.batches >= spec.batch_cap || stop() {
             return Outcome::Capped;
         }
-        let deleted = match with_retries::<A, B>(pool, spec, batch, &cutoff, report).await {
+        let deleted = match with_retries::<A, B>(pool, spec, batch, &cutoff, stop, report).await {
             Ok(deleted) => deleted,
             Err(outcome) => return outcome,
         };
@@ -147,12 +147,15 @@ async fn read_cutoff<A: Arm>(
 }
 
 /// One batch, with the error policy: a deadlock up to [`DEADLOCK_ATTEMPTS`]
-/// times in all, a lock wait once, anything else once.
+/// times in all, a lock wait once, anything else once. A deadlock is not
+/// retried once `stop` is set: the pass ends `capped` and the next pass, after
+/// the restart, tries again.
 async fn with_retries<A: Arm, B: ArmBatch<A> + ?Sized>(
     pool: &Pool<A::Db>,
     spec: &SweepSpec,
     batch: &B,
     cutoff: &A::Cutoff,
+    stop: &(dyn Fn() -> bool + Sync),
     report: &mut PassReport,
 ) -> Result<u64, Outcome> {
     let mut deadlocks = 0;
@@ -168,6 +171,9 @@ async fn with_retries<A: Arm, B: ArmBatch<A> + ?Sized>(
                 deadlocks += 1;
                 if deadlocks >= DEADLOCK_ATTEMPTS {
                     return Err(Outcome::Deadlock);
+                }
+                if stop() {
+                    return Err(Outcome::Capped);
                 }
             }
             Some(Contention::LockTimeout) => return Err(Outcome::Deadlock),

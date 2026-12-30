@@ -8,7 +8,12 @@ mod common;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use yadgar_sweep::{run_pass, Hooks, Inject, Outcome};
+use sqlx::MySqlConnection;
+use yadgar_sweep::{run_pass, Batch, BatchFuture, Cutoff, Hooks, Inject, Outcome};
+
+/// The two tests share one global subscriber and one buffer, so they run one
+/// at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -41,6 +46,7 @@ fn captured() -> &'static Captured {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_log_line_or_span_field_names_a_key() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let out = captured();
     let db = common::scratch("logs").await;
     common::create_t(&db).await;
@@ -66,5 +72,55 @@ async fn no_log_line_or_span_field_names_a_key() {
     assert!(
         !text.contains("secret-key-"),
         "a key reached a log line:\n{text}"
+    );
+}
+
+/// A batch whose statement fails with a real 1062 on a seeded key (it copies one). The engine's
+/// message for it is `Duplicate entry 'secret-key-1' for key 'PRIMARY'`: it
+/// quotes the key, which is what the crate must never log (yaadgaar 1206,
+/// item 1). The injected SIGNAL message of the other test names no key, so
+/// only a real engine error can catch a log of the message.
+struct DuplicateKey;
+
+impl Batch for DuplicateKey {
+    fn run<'a>(
+        &'a self,
+        conn: &'a mut MySqlConnection,
+        _cutoff: &'a Cutoff,
+        _limit: u32,
+    ) -> BatchFuture<'a> {
+        Box::pin(async move {
+            // The statement text holds no key: sqlx logs it, and that is not
+            // the line under test.
+            sqlx::query("INSERT INTO t (k, created_at) SELECT k, NOW() FROM t LIMIT 1")
+                .execute(conn)
+                .await?;
+            Ok(1)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_error_that_quotes_a_key_logs_its_number_and_not_the_key() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let out = captured();
+    let db = common::scratch("logs_dup_key").await;
+    common::create_t(&db).await;
+    common::insert_t(&db, "secret-key-", 5, 31).await;
+    let pool = common::pool(&db, 2).await;
+    out.0.lock().expect("captured").clear();
+
+    let report = run_pass(&pool, &common::au5_spec(), &DuplicateKey).await;
+    assert_eq!(report.outcome, Outcome::Unavailable, "{report:?}");
+    assert_eq!(report.attempts, 1);
+
+    let text = String::from_utf8(out.0.lock().expect("captured").clone()).expect("utf8");
+    assert!(
+        text.contains("engine error 1062"),
+        "the failed batch was not logged by its class:\n{text}"
+    );
+    assert!(
+        !text.contains("secret-key-"),
+        "an engine message that quotes a key reached a log line:\n{text}"
     );
 }

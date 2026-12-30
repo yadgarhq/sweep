@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use sqlx::MySqlConnection;
 use tokio::sync::{oneshot, Notify};
-use yadgar_sweep::{spawn, Batch, BatchFuture, Cutoff, Hooks, PassReport, SweepSpec};
+use yadgar_sweep::{spawn, Batch, BatchFuture, Cutoff, Hooks, Outcome, PassReport, SweepSpec};
 
 /// Records when each batch starts.
 #[derive(Clone, Default)]
@@ -120,4 +120,89 @@ async fn shutdown_lets_the_batch_in_flight_finish_and_starts_no_other() {
     assert_eq!(batch.calls(), 1, "no batch starts after the signal");
     assert_eq!(holds.load(Ordering::SeqCst), 1);
     assert!(ended < Duration::from_secs(1));
+}
+
+/// Holds its first call, then fails it with a real 1213; every later call
+/// deletes as `TBatch` does. It counts the calls.
+#[derive(Clone)]
+struct DeadlockOnce {
+    inner: common::TBatch,
+    held: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl Batch for DeadlockOnce {
+    fn run<'a>(
+        &'a self,
+        conn: &'a mut MySqlConnection,
+        cutoff: &'a Cutoff,
+        limit: u32,
+    ) -> BatchFuture<'a> {
+        Box::pin(async move {
+            if self.inner.calls.load(Ordering::SeqCst) == 0 {
+                self.inner.calls.fetch_add(1, Ordering::SeqCst);
+                self.held.notify_one();
+                self.release.notified().await;
+                sqlx::raw_sql(
+                    "SIGNAL SQLSTATE '40001' SET MYSQL_ERRNO = 1213, \
+                     MESSAGE_TEXT = 'injected deadlock'",
+                )
+                .execute(&mut *conn)
+                .await?;
+            }
+            self.inner.run(conn, cutoff, limit).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shutdown_before_a_deadlock_retry_starts_no_retry() {
+    let db = common::scratch("loop_stop_before_retry").await;
+    common::create_t(&db).await;
+    common::insert_t(&db, "old-", 2500, 31).await;
+    let pool = common::pool(&db, 2).await;
+    let report = Arc::new(Mutex::new(None::<PassReport>));
+    let report_hook = report.clone();
+    let hooks = Hooks::new().on_pass_end(Arc::new(move |r: &PassReport| {
+        *report_hook.lock().expect("report") = Some(r.clone());
+    }));
+    let spec = common::au5_spec().with_hooks(hooks);
+    let batch = DeadlockOnce {
+        inner: common::TBatch::default(),
+        held: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let handle = spawn(pool, spec, batch.clone(), async move {
+        let _ = stop_rx.await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), batch.held.notified())
+        .await
+        .expect("the first attempt reached the hold");
+    let _ = stop_tx.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    batch.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("the loop ended within 2 s of the release")
+        .expect("no panic");
+
+    let report = report
+        .lock()
+        .expect("report")
+        .clone()
+        .expect("a pass ended");
+    assert_eq!(report.outcome, Outcome::Capped, "{report:?}");
+    assert_eq!(
+        report.attempts, 1,
+        "no attempt after the signal: {report:?}"
+    );
+    assert_eq!(report.deleted, 0);
+    assert_eq!(
+        batch.inner.calls(),
+        1,
+        "the batch ran again after the signal"
+    );
+    assert_eq!(common::count_t(&db).await, 2500);
 }

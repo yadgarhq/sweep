@@ -1829,7 +1829,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "yadgar-store"
 version = "0.1.0"
-source = "git+https://github.com/yadgarhq/store.git?tag=v0.9.1#e09bb65413fd47decf7a6327dfd03ae1fb434e51"
+source = "git+https://github.com/yadgarhq/store.git?tag=v0.9.2#4b8a071264bf330cff9392418508afc8dde607ef"
 dependencies = [
  "sha2",
  "sqlx",

@@ -11,7 +11,7 @@ repository = "https://github.com/yadgarhq/sweep"
 # The pool type and the error classes (ADR-1721 consequences). `sqlstate` is
 # where 1213 and 1205 are told apart, once for the estate (ADR-1616); this
 # crate reads that classification rather than matching numbers itself.
-yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.9.1" }
+yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.9.2" }
 # The features `yadgar-store` already enables, and no more: rustls, never
 # native-tls (D63); no `chrono` or `time`, as in every consumer, so the cutoff
 # crosses as text and epoch seconds (`src/cutoff.rs`).

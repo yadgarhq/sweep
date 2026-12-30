@@ -19,7 +19,12 @@
 //! ctid IN (SELECT ctid FROM t WHERE created_at < $1 ORDER BY created_at
 //! LIMIT $2 FOR UPDATE SKIP LOCKED)`. With `SKIP LOCKED` a batch can come back
 //! short while a peer holds old rows; the peer deletes them, and if it rolls
-//! back, the next pass does.
+//! back, the next pass does. The lock holder can be any transaction, not only
+//! a peer sweep: an application `UPDATE` on an expired row skips it the same
+//! way. So "nothing old is left" means nothing old that the batch can lock. A
+//! row another transaction holds waits at most one interval, and the pass
+//! still ends `ok`: the crate gets only a count, so it cannot tell a skipped
+//! row from an empty table.
 
 mod cutoff;
 
@@ -39,7 +44,8 @@ use crate::{BatchFuture, PassReport, SweepSpec};
 /// One batch of the owner's sweep on PostgreSQL. The contract is
 /// [`crate::Batch`]'s: delete at most `limit` units older than `cutoff`,
 /// return how many, and return fewer than `limit` only when nothing older than
-/// `cutoff` is left. `run` must not commit, roll back or change the isolation.
+/// `cutoff` is left that the batch can lock (see the module notes on `SKIP
+/// LOCKED`). `run` must not commit, roll back or change the isolation.
 pub trait Batch: Send + Sync {
     /// Run one batch inside the transaction the crate opened on `conn`.
     fn run<'a>(

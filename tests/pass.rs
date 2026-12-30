@@ -83,7 +83,11 @@ async fn every_batch_of_a_pass_gets_the_cutoff_read_at_its_start() {
 /// expired parent, then that parent once it has no child left, then the next
 /// parent (wiki W11, agent-prompt AP8). It fills the batch, so a short batch
 /// means nothing old is left, which is what the crate's stop rule reads.
-struct ParentChild;
+#[derive(Default)]
+struct ParentChild {
+    /// The units each call returned, in order.
+    returned: std::sync::Mutex<Vec<u64>>,
+}
 
 impl Batch for ParentChild {
     fn run<'a>(
@@ -93,36 +97,49 @@ impl Batch for ParentChild {
         limit: u32,
     ) -> BatchFuture<'a> {
         Box::pin(async move {
-            let mut units: u64 = 0;
-            while units < u64::from(limit) {
-                let parent: Option<(i64,)> = sqlx::query_as(
-                    "SELECT id FROM p WHERE deleted_at < ? ORDER BY deleted_at, id LIMIT 1",
-                )
-                .bind(cutoff)
-                .fetch_optional(&mut *conn)
-                .await?;
-                let Some((id,)) = parent else {
-                    break;
-                };
-                let room = u64::from(limit) - units;
-                let children = sqlx::query("DELETE FROM c WHERE p_id = ? LIMIT ?")
-                    .bind(id)
-                    .bind(room)
-                    .execute(&mut *conn)
-                    .await?
-                    .rows_affected();
-                units += children;
-                if children == room {
-                    break;
-                }
-                units += sqlx::query("DELETE FROM p WHERE id = ?")
-                    .bind(id)
-                    .execute(&mut *conn)
-                    .await?
-                    .rows_affected();
-            }
+            let units = self.erase(conn, cutoff, limit).await?;
+            self.returned.lock().expect("returned").push(units);
             Ok(units)
         })
+    }
+}
+
+impl ParentChild {
+    async fn erase(
+        &self,
+        conn: &mut MySqlConnection,
+        cutoff: &Cutoff,
+        limit: u32,
+    ) -> Result<u64, sqlx::Error> {
+        let mut units: u64 = 0;
+        while units < u64::from(limit) {
+            let parent: Option<(i64,)> = sqlx::query_as(
+                "SELECT id FROM p WHERE deleted_at < ? ORDER BY deleted_at, id LIMIT 1",
+            )
+            .bind(cutoff)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((id,)) = parent else {
+                break;
+            };
+            let room = u64::from(limit) - units;
+            let children = sqlx::query("DELETE FROM c WHERE p_id = ? LIMIT ?")
+                .bind(id)
+                .bind(room)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+            units += children;
+            if children == room {
+                break;
+            }
+            units += sqlx::query("DELETE FROM p WHERE id = ?")
+                .bind(id)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+        }
+        Ok(units)
     }
 }
 
@@ -175,9 +192,18 @@ async fn a_children_first_erase_never_leaves_an_orphan() {
     .with_hooks(hooks);
     let pool = common::pool(&db, 4).await;
 
-    let report = run_pass(&pool, &spec, &ParentChild).await;
+    let erase = ParentChild::default();
+    let report = run_pass(&pool, &spec, &erase).await;
 
     assert_eq!(report.outcome, Outcome::Ok);
+    // Criterion 2 (amended, docs#288): 3 parents of 2,500 children are 7,503
+    // units, so the batch runs 8 times: 7 full ones of 1,000 and a last of 503.
+    assert_eq!(report.batches, 8, "{report:?}");
+    assert_eq!(report.deleted, 7503);
+    let returned = erase.returned.lock().expect("returned").clone();
+    let mut expected = vec![1000_u64; 7];
+    expected.push(503);
+    assert_eq!(returned, expected, "units each batch returned");
     assert_eq!(common::count(&db, "SELECT COUNT(*) FROM c").await, 0);
     assert_eq!(common::count(&db, "SELECT COUNT(*) FROM p").await, 0);
     assert!(

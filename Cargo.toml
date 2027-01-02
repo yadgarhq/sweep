@@ -11,7 +11,7 @@ repository = "https://github.com/yadgarhq/sweep"
 # The pool type and the error classes (ADR-1721 consequences). `sqlstate` is
 # where 1213 and 1205 are told apart, once for the estate (ADR-1616); this
 # crate reads that classification rather than matching numbers itself.
-yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.9.7" }
+yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.9.8" }
 # The features `yadgar-store` already enables, and no more: rustls, never
 # native-tls (D63); no `chrono` or `time`, as in every consumer, so the cutoff
 # crosses as text and epoch seconds (`src/cutoff.rs`).
@@ -31,7 +31,7 @@ thiserror = "2"
 # D67's job envelope (yaadgaar 910): each pass emits one `KIND_JOB` wide event
 # through `job::Job`. No `grpc` feature: this crate builds no gRPC stack
 # (ADR-1619). A `-db` pins the SAME tag, or it links two copies of the crate.
-yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.3.8" }
+yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.3.11" }
 
 [features]
 # Test-only surface: `Hooks` (hold a batch open after its statement, run after

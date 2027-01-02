@@ -1,8 +1,14 @@
 //! The crate names no module table and builds no gRPC client: it depends on no
-//! `yadgar-*` crate but `yadgar-store`, and not on `tonic` (ADR-1619; plan BC,
-//! criterion 15).
+//! `yadgar-*` crate but `yadgar-store` and `yadgar-telemetry`, and on no `tonic`
+//! runtime crate (ADR-1619; plan BC, criterion 15). `yadgar-telemetry` (yaadgaar
+//! 910) emits the one KIND_JOB event per pass; its build script pulls the
+//! build-time crates `tonic-build` and `tonic-prost-build`, which generate types
+//! and link no client.
 
 use std::path::Path;
+
+/// Build-script crates that generate types. Neither links a gRPC client.
+const BUILD_ONLY_TONIC: [&str; 2] = ["tonic-build", "tonic-prost-build"];
 
 fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
     for entry in std::fs::read_dir(dir).expect("read src") {
@@ -46,9 +52,13 @@ fn the_lock_file_has_no_tonic_and_no_other_yadgar_crate() {
         .collect();
     assert!(names.contains(&"yadgar-store"));
     for name in names {
-        assert!(!name.starts_with("tonic"), "Cargo.lock holds {name}");
         assert!(
-            !name.starts_with("yadgar-") || name == "yadgar-store" || name == "yadgar-sweep",
+            !name.starts_with("tonic") || BUILD_ONLY_TONIC.contains(&name),
+            "Cargo.lock holds {name}"
+        );
+        assert!(
+            !name.starts_with("yadgar-")
+                || ["yadgar-store", "yadgar-sweep", "yadgar-telemetry"].contains(&name),
             "Cargo.lock holds {name}"
         );
     }

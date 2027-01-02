@@ -28,6 +28,10 @@ tracing = "0.1"
 # series is then silently absent from /metrics (yaadgaar 1221).
 metrics = "0.25"
 thiserror = "2"
+# D67's job envelope (yaadgaar 910): each pass emits one `KIND_JOB` wide event
+# through `job::Job`. No `grpc` feature: this crate builds no gRPC stack
+# (ADR-1619). A `-db` pins the SAME tag, or it links two copies of the crate.
+yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.3.8" }
 
 [features]
 # Test-only surface: `Hooks` (hold a batch open after its statement, run after
@@ -56,6 +60,8 @@ metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # A captured subscriber with `log` bridged, for the no-key-in-any-log suite.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 tracing-log = "0.2"
+# Reads the job event's JSON line back (tests/job_event.rs, tests/pass.rs).
+serde_json = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -197,3 +197,20 @@ impl Batch for TBatch {
         })
     }
 }
+
+/// A telemetry sink that keeps what the pass emitted (yaadgaar 910).
+#[derive(Default)]
+pub struct Capture(Mutex<Vec<String>>);
+
+impl yadgar_telemetry::record::Sink for Capture {
+    fn write_record(&self, line: &str) -> std::io::Result<()> {
+        self.0.lock().expect("capture").push(line.to_string());
+        Ok(())
+    }
+}
+
+impl Capture {
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().expect("capture").clone()
+    }
+}

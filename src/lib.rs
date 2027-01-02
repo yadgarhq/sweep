@@ -15,6 +15,10 @@
 //!   stops the pass at once, and an unreachable store stops the pass; none of
 //!   them ends the loop or the process;
 //! - the metrics, named from the owner's `module` and `kind`;
+//! - one `KIND_JOB` wide event per pass (D67's job envelope), through
+//!   `yadgar-telemetry`'s `job::Job`: `service` is the `module`, `tool` is
+//!   `<kind>_sweep`, the outcome is the metrics' `outcome` label, and
+//!   `rows_touched` is the units the pass deleted;
 //! - shutdown: the batch in flight commits or rolls back whole, and no batch
 //!   starts after the signal;
 //! - logs of the module, the kind, the outcome and the counts only.

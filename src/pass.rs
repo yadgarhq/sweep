@@ -75,6 +75,10 @@ pub(crate) async fn run_pass_until<A: Arm, B: ArmBatch<A> + ?Sized>(
     batch: &B,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> PassReport {
+    // D67's job envelope (yaadgaar 910): one `KIND_JOB` wide event per pass,
+    // its clock started before the cutoff read. `service` is the owner's
+    // module and `tool` is `<kind>_sweep`, the names its metrics carry.
+    let job = yadgar_telemetry::job::Job::start(&spec.module, &format!("{}_sweep", spec.kind));
     let mut report = PassReport {
         outcome: Outcome::Ok,
         deleted: 0,
@@ -88,6 +92,7 @@ pub(crate) async fn run_pass_until<A: Arm, B: ArmBatch<A> + ?Sized>(
         Box::pin(sweep::<A, B>(pool, spec, batch, stop, &mut report));
     report.outcome = pass.await;
     crate::metrics::record(spec, &report);
+    job.finish(report.outcome.as_str(), report.deleted);
     tracing::info!(
         module = %spec.module,
         kind = %spec.kind,

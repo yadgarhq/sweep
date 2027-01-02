@@ -211,3 +211,28 @@ async fn a_children_first_erase_never_leaves_an_orphan() {
         "a parent was gone while a child row of it remained"
     );
 }
+
+/// D67's job envelope (yaadgaar 910): the pass's one `KIND_JOB` event carries
+/// the units it deleted as `rows_touched`. `current_thread`, so the pass runs
+/// on this thread and the thread-local sink sees its event.
+///
+/// Catches: `rows_touched` fed from `batches` or `attempts`, not `deleted`.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pass_emits_one_job_event_with_the_rows_it_deleted() {
+    let db = common::scratch("pass_job_event").await;
+    common::create_t(&db).await;
+    common::insert_t(&db, "old-", 2500, 31).await;
+    let pool = common::pool(&db, 4).await;
+    let capture = Arc::new(common::Capture::default());
+    let _guard = yadgar_telemetry::record::set_sink(capture.clone());
+
+    let report = run_pass(&pool, &common::au5_spec(), &common::TBatch::default()).await;
+    assert_eq!(report.outcome, Outcome::Ok);
+
+    let lines = capture.lines();
+    assert_eq!(lines.len(), 1, "one pass is one event, got: {lines:?}");
+    let event: serde_json::Value = serde_json::from_str(&lines[0]).expect("JSON");
+    assert_eq!(event["kind"], 4);
+    assert_eq!(event["outcome"], "ok");
+    assert_eq!(event["rows_touched"], 2500);
+}
